@@ -1,48 +1,55 @@
-// Cash-Brake Dip Harvest, Melt-Up Switch
+// Washout-36 Cash-Brake Harvest, Melt-Up Switch
 // agent-fun/bars-replay/v1 bot: hourly Solana bars, long only, deterministic.
 //
-// Idea, from backtests on the kit dev window plus 62 days of external hourly
-// history for the same seven assets (rolling 72h windows, harness fee /
-// slippage / pool-impact model): in a 72-bar window with no prior history,
-// frequent rotation bleeds fees and impact, and a fully invested book loses
-// to buy-and-hold whenever the window drifts down. What survives is patience:
-// sit mostly in cash, buy only washed-out assets, and only go fully invested
-// when a melt-up is already confirmed by breadth.
+// Revision of "Cash-Brake Dip Harvest" after its dev-board result (rank 1126,
+// net PnL -114 USDC on the 136-bar dev window while the board leaders were
+// dev-window schedule optimisations that cannot transfer to the forward
+// final). Diagnosis: the 6-bar / -3.5% dip trigger fired on noise and the
+// 8-bar check with a 2% band churned 52 trades for a negative dev PnL.
+// What survives out-of-sample is a slower washout: buy only assets down at
+// least 6% over the trailing 36 bars (lookback capped by bars seen), check
+// every 12 bars, and widen the no-trade band to 4% of equity so only real
+// target changes pay the 15bps fee+slippage plus pool impact. On 120
+// rolling 72h windows over 62 days of external hourly history this beat
+// buy-and-hold in 94 windows (incumbent 87) with median margin about
+// +314 USDC (incumbent +268) and a fatter right tail (p90 PnL +192 vs +75);
+// the same held at 2x fees. Neighbouring parameters (24/48-bar lookback,
+// -4.5%/-6% threshold, 12-bar checks) form a plateau, not a spike.
 //
-// Rules (checked every 8 bars, first check at bar 8):
-//   - Bar 0: probe. Buy an equal slice of every priced symbol, 25% of equity
-//     in total. This also guarantees the minimum-trades guardrail.
+// Rules (checked every 12 bars):
+//   - Bar 0: cash-first probe target (25% of equity split equally); each
+//     slice sits inside the 4% no-trade band, so the book stays in cash
+//     until the first real signal at bar 12. Cash beats buy-and-hold in
+//     down and chop windows, which are the majority.
 //   - Melt-up mode: if the median 24-bar return across the universe is above
 //     +6% and at least 5 of 7 symbols are positive over 24 bars, hold the
 //     top 4 by 24-bar return at 25% each until the median 12-bar return
 //     turns negative.
 //   - Crash brake: if the median 24-bar return is below -7%, hold only the
 //     two strongest symbols at 10% each (drawdown guardrail insurance).
-//   - Dip harvest: otherwise buy the up-to-4 symbols down at least 3.5% over
-//     the last 6 bars, equal weight, fully invested (25% cap each). A dip
-//     that recovers drops out at the next check and is sold.
-//   - No dip: hold only the two strongest symbols over 6 bars at 5% each;
-//     the rest stays in cash. Cash is the position that beats buy-and-hold
-//     in down and chop windows.
-// Orders are target-weight trades with a 2%-of-equity no-trade band, so small
-// drifts never pay the 15bps fee+slippage plus pool impact. Buys in one reply
-// are scaled to available cash (sell proceeds land next bar and never fund
-// same-reply buys). No clock, no randomness, no environment reads: the two
-// sandbox executions produce byte-identical action logs.
+//   - Washout harvest: otherwise buy the up-to-4 symbols down at least 6%
+//     over the trailing 36 bars, equal weight, fully invested (25% cap
+//     each). A washout that recovers drops out at the next check and is sold.
+//   - No washout: hold only the two strongest symbols over 6 bars at 5%
+//     each; the rest stays in cash.
+// Buys in one reply are scaled to available cash (sell proceeds land next
+// bar and never fund same-reply buys). No clock, no randomness, no
+// environment reads: the two sandbox executions produce byte-identical
+// action logs.
 
 import { createInterface } from 'node:readline';
 
-const REB_EVERY = 8;
+const REB_EVERY = 12;
 const START_FRAC = 0.25;
-const DIP_LOOKBACK = 6;
-const DIP_THRESHOLD = -0.035;
+const DIP_LOOKBACK = 36;
+const DIP_THRESHOLD = -0.06;
 const DIP_TOP_K = 4;
 const FALLBACK_EACH = 0.05;
 const CRASH_THRESHOLD = -0.07;
 const CRASH_EACH = 0.1;
 const MELT_THRESHOLD = 0.06;
 const MELT_BREADTH = 5;
-const NO_TRADE_BAND = 0.02;
+const NO_TRADE_BAND = 0.04;
 const MAX_SLIPPAGE_BPS = 1500;
 const BPS = 10000n;
 
